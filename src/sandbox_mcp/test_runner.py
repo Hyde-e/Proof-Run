@@ -17,6 +17,33 @@ class TestMode(str, Enum):
     FIXED_TESTS = "fixed_tests"
 
 
+def resolve_test_mode(
+    mode: TestMode | str | None,
+    problem_id: str | None = None,
+    test_code: str | None = None,
+) -> TestMode:
+    """Resolve and normalize test mode, routing built-in problems without test_code to fixed_tests."""
+    if problem_id is not None and not isinstance(problem_id, str):
+        raise ValueError("problem_id must be a string when provided.")
+    if test_code is not None and not isinstance(test_code, str):
+        raise ValueError("test_code must be a string when provided.")
+
+    has_problem = bool(problem_id and problem_id.strip())
+    has_test_code = bool(test_code and test_code.strip())
+
+    if mode is None or (isinstance(mode, str) and not mode.strip()):
+        return TestMode.FIXED_TESTS if (has_problem and not has_test_code) else TestMode.SELF_TEST
+
+    normalized = mode.value if isinstance(mode, TestMode) else str(mode).strip().lower()
+    if normalized == TestMode.SELF_TEST.value:
+        if has_problem and not has_test_code:
+            return TestMode.FIXED_TESTS
+        return TestMode.SELF_TEST
+    if normalized == TestMode.FIXED_TESTS.value:
+        return TestMode.FIXED_TESTS
+    raise ValueError(f"Unsupported test mode {mode!r}. Expected 'self_test' or 'fixed_tests'.")
+
+
 PYTEST_COMMAND = [
     "python",
     "-m",

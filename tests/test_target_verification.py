@@ -13,7 +13,13 @@ from sandbox_mcp.session import (
     extract_python_code_from_message,
     inspect_python_target,
 )
-from sandbox_mcp.web_app import create_app, parse_text_tool_call
+from sandbox_mcp.test_runner import TestMode, resolve_test_mode
+from sandbox_mcp.web_app import (
+    _dispatch_tool,
+    _normalize_tool_call,
+    create_app,
+    parse_text_tool_call,
+)
 
 
 class _TargetAwareMockRunner:
@@ -169,6 +175,174 @@ def test_fallback_json_tool_parsing() -> None:
     assert parsed_list is not None
     assert parsed_list[0] == "run_tests"
     assert parsed_list[1]["mode"] == "self_test"
+
+
+def test_locked_problem_mode_resolution_and_normalization() -> None:
+    assert resolve_test_mode(None, problem_id="palindrome") == TestMode.FIXED_TESTS
+    assert resolve_test_mode("self_test", problem_id="palindrome") == TestMode.FIXED_TESTS
+    assert (
+        resolve_test_mode(
+            "self_test",
+            problem_id="palindrome",
+            test_code="def test_custom(): assert True",
+        )
+        == TestMode.SELF_TEST
+    )
+
+    name, normalized = _normalize_tool_call(
+        "run_tests",
+        {
+            "mode": "self_test",
+            "problem_id": "merge_intervals",
+            "solution_code": "def is_palindrome(value): return True",
+            "test_code": "def test_custom(): assert True",
+        },
+        intent="debug_loop",
+        active_problem_id="palindrome",
+        valid_problem_ids=frozenset({"palindrome", "merge_intervals", "valid_brackets"}),
+    )
+    assert name == "run_tests"
+    assert normalized["mode"] == "fixed_tests"
+    assert normalized["problem_id"] == "palindrome"
+    assert "test_code" not in normalized
+
+    _, edge_args = _normalize_tool_call(
+        "run_tests",
+        {
+            "mode": "fixed_tests",
+            "solution_code": "wrong",
+            "test_code": "def test_edge(): pass",
+        },
+        intent="edge_cases",
+        locked_target_code="def fibonacci(n): return n",
+        active_problem_id="palindrome",
+    )
+    assert edge_args["mode"] == "self_test"
+    assert edge_args["problem_id"] is None
+    assert edge_args["solution_code"] == "def fibonacci(n): return n"
+
+
+def test_service_routes_locked_problem_and_validates_missing_self_tests() -> None:
+    runner = _TargetAwareMockRunner()
+    services = SandboxServices(runner=runner)
+
+    challenge_result = services.run_tests(
+        mode="self_test",
+        solution_code="def is_palindrome(value): return True",
+        problem_id="palindrome",
+        task_id="route-challenge",
+    )
+    assert challenge_result["mode"] == "fixed_tests"
+    assert challenge_result["problem_id"] == "palindrome"
+
+    missing_tests = services.run_tests(
+        mode="self_test",
+        solution_code="def calculate(value): return value",
+        task_id="missing-tests",
+    )
+    assert missing_tests["status"] == ExecutionStatus.INTERNAL_ERROR.value
+    assert "`test_code` is required" in missing_tests["error_message"]
+    assert len(runner.calls) == 1
+
+
+def test_stub_and_unchanged_failed_attempt_feedback() -> None:
+    services = SandboxServices(runner=_TargetAwareMockRunner())
+    stub = "def is_palindrome(value):\n    raise NotImplementedError()\n"
+
+    first = services.run_tests(
+        mode="fixed_tests",
+        solution_code=stub,
+        problem_id="palindrome",
+        task_id="stub-feedback",
+    )
+    assert first["passed"] is False
+    assert "NotImplementedError" in first["tool_feedback"]
+
+    repeated = services.run_tests(
+        mode="fixed_tests",
+        solution_code=stub,
+        problem_id="palindrome",
+        task_id="stub-feedback",
+    )
+    assert repeated["no_code_change"] is True
+    assert "identical" in repeated["tool_feedback"]
+
+
+def test_debug_loop_rejects_unrelated_replacement_target() -> None:
+    runner = _TargetAwareMockRunner()
+    services = SandboxServices(runner=runner)
+    result = _dispatch_tool(
+        services,
+        "run_tests",
+        {
+            "mode": "self_test",
+            "solution_code": "def is_palindrome(value): return True",
+            "test_code": "def test_fib(): assert True",
+        },
+        "target-locked-debug",
+        intent="debug_loop",
+        locked_target_code="def fibonacci(n): return n",
+    )
+
+    assert result["status"] == ExecutionStatus.INTERNAL_ERROR.value
+    assert "locked to the active target `fibonacci`" in result["error_message"]
+    assert runner.calls == []
+
+
+def test_duplicate_failing_tool_call_is_stopped_early(monkeypatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("SANDBOX_MODEL", "test-model")
+    solution = "def fibonacci(n):\n    # BUGGY\n    return 0\n"
+    tests = "def test_fibonacci():\n    assert True\n"
+    model_requests = 0
+
+    def model_response(request: httpx.Request) -> httpx.Response:
+        nonlocal model_requests
+        model_requests += 1
+        tool_call = {
+            "id": f"duplicate-{model_requests}",
+            "type": "function",
+            "function": {
+                "name": "run_tests",
+                "arguments": json.dumps(
+                    {
+                        "mode": "self_test",
+                        "solution_code": solution,
+                        "test_code": tests,
+                    }
+                ),
+            },
+        }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [tool_call],
+                        }
+                    }
+                ]
+            },
+        )
+
+    runner = _TargetAwareMockRunner()
+    client = TestClient(
+        create_app(runner=runner, model_transport=httpx.MockTransport(model_response))
+    )
+    response = client.post(
+        "/api/chat",
+        json={"task_id": "repeat-failure", "message": "Verify this code"},
+    )
+
+    assert response.status_code == 200
+    events = response.json()["events"]
+    errors = [event["message"] for event in events if event["type"] == "error"]
+    assert any("repeated the exact same failing" in message for message in errors)
+    assert model_requests == 2
+    assert len(runner.calls) == 1
 
 
 def test_per_task_id_active_target_state_and_session_endpoint(monkeypatch) -> None:
@@ -473,6 +647,8 @@ def test_network_block_probe_verifies_isolation_and_preserves_target() -> None:
     assert probe["isolation_verified"] is True
     assert probe["security_check"] == "PASS"
     assert probe["verdict"] == "PASS"
+    assert probe["telemetry"]["probe_type"] == "network_block"
+    assert probe["telemetry"]["isolation_verified"] is True
     assert "Network is unreachable" in probe["stderr"]
 
     # Active target code must remain untouched
@@ -517,7 +693,51 @@ def test_timeout_guard_probe_uses_short_timeout_and_preserves_target() -> None:
     assert probe["timeout_verified"] is True
     assert probe["security_check"] == "PASS"
     assert probe["verdict"] == "PASS"
+    assert probe["telemetry"]["timeout_seconds"] == 2.0
+    assert probe["telemetry"]["timed_out"] is True
 
     session = client.get("/api/session/timeout-task").json()
     assert session["active_code"] == fib_code
     assert session["active_entrypoint"] == "fibonacci"
+
+
+def test_network_probe_does_not_treat_unrelated_oserror_as_isolation() -> None:
+    class PermissionErrorRunner(_TargetAwareMockRunner):
+        def run(
+            self,
+            files: dict[str, str],
+            command: list[str],
+            timeout_seconds: float | None = None,
+        ) -> ExecutionResult:
+            if "socket.create_connection" in files.get("main.py", ""):
+                self.calls.append(
+                    {
+                        "files": dict(files),
+                        "command": list(command),
+                        "timeout_seconds": timeout_seconds,
+                    }
+                )
+                return ExecutionResult(
+                    status=ExecutionStatus.RUNTIME_ERROR,
+                    exit_code=1,
+                    stdout="Probe started.\n",
+                    stderr="OSError: [Errno 13] Permission denied\n",
+                    duration_seconds=0.01,
+                )
+            return super().run(files, command, timeout_seconds)
+
+    client = TestClient(create_app(runner=PermissionErrorRunner()))
+    response = client.post(
+        "/api/chat",
+        json={"task_id": "network-error", "message": "Check network", "intent": "network_block"},
+    )
+
+    assert response.status_code == 200
+    probe = next(
+        event["result"]
+        for event in response.json()["events"]
+        if event["type"] == "tool_result"
+    )
+    assert probe["security_check"] == "FAIL"
+    assert probe["telemetry"]["status"] == "runtime_error"
+    assert probe["telemetry"]["isolation_verified"] is False

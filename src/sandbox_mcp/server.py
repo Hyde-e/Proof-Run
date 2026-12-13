@@ -4,6 +4,7 @@ from dataclasses import asdict
 import inspect
 import logging
 from pathlib import Path
+import re
 import sys
 from typing import Any, Literal
 
@@ -17,11 +18,19 @@ from sandbox_mcp.test_runner import (
     DEFAULT_MAX_EXTRA_BYTES,
     DEFAULT_MAX_EXTRA_FILES,
     PytestTestRunner,
+    TestMode,
     TestRunResult,
+    resolve_test_mode,
     validate_extra_files,
 )
 
 logger = logging.getLogger(__name__)
+
+_NOT_IMPLEMENTED_RE = re.compile(r"\braise\s+NotImplementedError\b")
+STUB_OR_UNCHANGED_FEEDBACK = (
+    "Your solution_code is identical to the previous failing attempt (or still contains NotImplementedError). "
+    "You must provide a complete, modified implementation of the target function in solution_code before calling run_tests again."
+)
 
 SERVER_INSTRUCTIONS = (
     "You are connected to an isolated Docker-based Python execution and pytest sandbox. "
@@ -30,6 +39,9 @@ SERVER_INSTRUCTIONS = (
     "1. `self_test`: You write both `solution_code` and `test_code` from the student's prompt.\n"
     "2. `fixed_tests`: The student picks a built-in challenge (`list_problems`) and you submit "
     "only `solution_code` against locked tests.\n\n"
+    "Note: `/workspace` is mounted strictly read-only inside the sandbox. Use `/tmp` for temporary "
+    "scratch files if needed, and pass code updates via `run_tests(solution_code=...)` rather than "
+    "writing `/workspace/solution.py` from inside `main.py`.\n\n"
     "Explain each failure clearly to the student before editing code, and obey any `loop_warning`."
 )
 
@@ -239,6 +251,17 @@ class SandboxServices:
         extra_files: dict[str, str] | None = None,
         task_id: str = "default",
     ) -> dict[str, Any]:
+        if not isinstance(solution_code, str):
+            return {
+                "status": ExecutionStatus.INTERNAL_ERROR.value,
+                "error_message": "`solution_code` must be a string.",
+            }
+        if test_code is not None and not isinstance(test_code, str):
+            return {
+                "status": ExecutionStatus.INTERNAL_ERROR.value,
+                "error_message": "`test_code` must be a string when provided.",
+            }
+
         with self.tracker.task_lock(task_id):
             loop_warning = self.tracker.loop_warning_for_task_id(task_id)
             if loop_warning:
@@ -263,12 +286,26 @@ class SandboxServices:
             prev_target = self.tracker.get_target(task_id)
             diff_info = compute_line_diff_summary(prev_target.active_code, solution_code)
 
-            if mode == "self_test":
+            try:
+                resolved_mode = resolve_test_mode(mode, problem_id=problem_id, test_code=test_code)
+            except ValueError as exc:
+                return {
+                    "status": ExecutionStatus.INTERNAL_ERROR.value,
+                    "error_message": str(exc),
+                }
+
+            if resolved_mode == TestMode.SELF_TEST:
                 if not test_code or not test_code.strip():
                     return {
                         "status": ExecutionStatus.INTERNAL_ERROR.value,
-                        "error_message": "In 'self_test' mode, `test_code` is required.",
+                        "error_message": (
+                            "In 'self_test' mode, `test_code` is required. "
+                            "Provide valid pytest functions in `test_code`, or use "
+                            "`mode=\"fixed_tests\"` with a valid `problem_id`."
+                        ),
                     }
+                task_key = f"self_test:{task_id}"
+                prev_failed_code = self.tracker.get_last_failed_code(task_key)
                 if solution_code.strip():
                     self.tracker.set_target(
                         task_id,
@@ -281,21 +318,28 @@ class SandboxServices:
                     test_code=test_code,
                     extra_files=extra_files,
                 )
-                task_key = f"self_test:{task_id}"
             else:
                 if test_code is not None:
-                    return {
-                        "status": ExecutionStatus.INTERNAL_ERROR.value,
-                        "error_message": (
-                            "In 'fixed_tests' mode, `test_code` cannot be supplied because "
-                            "tests are locked to the selected `problem_id`."
-                        ),
-                    }
+                    if not test_code.strip():
+                        test_code = None
+                    else:
+                        return {
+                            "status": ExecutionStatus.INTERNAL_ERROR.value,
+                            "error_message": (
+                                "In 'fixed_tests' mode, `test_code` cannot be supplied because "
+                                "tests are locked to the selected `problem_id`."
+                            ),
+                        }
                 if not problem_id or not problem_id.strip():
                     return {
                         "status": ExecutionStatus.INTERNAL_ERROR.value,
-                        "error_message": "In 'fixed_tests' mode, `problem_id` is required.",
+                        "error_message": (
+                            "In 'fixed_tests' mode, `problem_id` is required along with a complete "
+                            "`solution_code`."
+                        ),
                     }
+                task_key = f"fixed_tests:{problem_id}:{task_id}"
+                prev_failed_code = self.tracker.get_last_failed_code(task_key)
                 if solution_code.strip():
                     self.tracker.set_target(
                         task_id,
@@ -308,10 +352,9 @@ class SandboxServices:
                     problem_id=problem_id,
                     extra_files=extra_files,
                 )
-                task_key = f"fixed_tests:{problem_id}:{task_id}"
 
-            feedback = self.tracker.record(task_key, result)
-            return _format_test_result(
+            feedback = self.tracker.record(task_key, result, solution_code=solution_code)
+            payload = _format_test_result(
                 result=result,
                 attempt_number=feedback.attempt_number,
                 consecutive_failures=feedback.consecutive_failures,
@@ -319,6 +362,20 @@ class SandboxServices:
                 loop_warning=feedback.loop_warning,
                 diff_info=diff_info,
             )
+            has_not_implemented = bool(_NOT_IMPLEMENTED_RE.search(solution_code))
+            identical_to_prev_failure = (
+                prev_failed_code is not None and solution_code == prev_failed_code
+            )
+            unchanged = identical_to_prev_failure or diff_info.get("diff_summary") == "unchanged"
+            payload["no_code_change"] = bool(not result.all_passed and unchanged)
+            if not result.all_passed and (has_not_implemented or identical_to_prev_failure):
+                payload["tool_feedback"] = STUB_OR_UNCHANGED_FEEDBACK
+                orig_error = payload.get("error_message")
+                if not orig_error or orig_error == "One or more unit tests failed.":
+                    payload["error_message"] = STUB_OR_UNCHANGED_FEEDBACK
+                else:
+                    payload["error_message"] = f"{orig_error} {STUB_OR_UNCHANGED_FEEDBACK}"
+            return payload
 
     def reset_attempts(self, task_id: str | None = None) -> dict[str, str]:
         if task_id is None:

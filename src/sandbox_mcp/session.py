@@ -21,6 +21,7 @@ class _TaskState:
     attempt_count: int = 0
     consecutive_failures: int = 0
     seen_test_names: set[str] = field(default_factory=set)
+    last_failed_solution_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -330,7 +331,18 @@ class SessionTracker:
             else:
                 self._targets.pop(task_id, None)
 
-    def record(self, task_key: str, result: TestRunResult) -> SessionFeedback:
+    def get_last_failed_code(self, task_key: str) -> str | None:
+        """Return the previous failing solution_code recorded for task_key, if any."""
+        with self._lock:
+            state = self._tasks.get(task_key)
+            return state.last_failed_solution_code if state is not None else None
+
+    def record(
+        self,
+        task_key: str,
+        result: TestRunResult,
+        solution_code: str | None = None,
+    ) -> SessionFeedback:
         """Record a test run outcome and return any integrity or loop warnings."""
         with self._lock:
             state = self._tasks.setdefault(task_key, _TaskState())
@@ -341,9 +353,12 @@ class SessionTracker:
 
             if result.all_passed:
                 state.consecutive_failures = 0
+                state.last_failed_solution_code = None
                 loop_warning = None
             else:
                 state.consecutive_failures += 1
+                if solution_code is not None:
+                    state.last_failed_solution_code = solution_code
                 loop_warning = self._check_loop_guardrail(state)
 
             while len(self._tasks) > self.max_tracked_tasks:

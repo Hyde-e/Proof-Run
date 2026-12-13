@@ -14,9 +14,9 @@ from fastapi.responses import FileResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel, Field
 
-from sandbox_mcp.models import ActiveTargetState, SandboxRunner
+from sandbox_mcp.models import ActiveTargetState, ExecutionStatus, SandboxRunner
 from sandbox_mcp.problems import ProblemNotFoundError
-from sandbox_mcp.server import SandboxServices
+from sandbox_mcp.server import SandboxServices, _NOT_IMPLEMENTED_RE
 from sandbox_mcp.session import (
     extract_python_code_from_message,
     inspect_python_target,
@@ -28,10 +28,11 @@ _SYSTEM_PROMPT = """You are an autonomous Python execution agent connected to a 
 CRITICAL RULES:
 1. NEVER show tool-call JSON blocks or `<placeholder>` snippets in your text reply. Always invoke the actual tool directly.
 2. When `run_tests` is called with `mode="self_test"`, you MUST provide BOTH `solution_code` and `test_code` (valid pytest functions).
-3. When `run_tests` is called with `mode="fixed_tests"`, provide `problem_id` and `solution_code` (do NOT pass `test_code`).
+3. When a built-in challenge (`problem_id`) is active (for solving or debugging), ALWAYS call `run_tests` with `mode="fixed_tests"`, `problem_id`, and a complete, modified `solution_code` (do NOT pass `test_code`, do NOT use `mode="self_test"`, and do NOT submit `raise NotImplementedError`).
 4. Always operate strictly on the active target code for the current `task_id` when one is loaded. NEVER substitute an unrelated example (such as `is_palindrome`) when active target code exists.
 5. If a tool returns an error or failing test, DO NOT stop and ask the user to run the next step—immediately call the tool again with corrected arguments on the same `task_id` until it passes or a guardrail warning triggers.
-6. Only write a final plain-English summary AFTER all required tool calls have finished executing."""
+6. Only write a final plain-English summary AFTER all required tool calls have finished executing.
+7. `/workspace` is strictly mounted read-only inside the Docker sandbox. Never attempt to write files under `/workspace` (such as `/workspace/solution.py`) from inside `run_python`, as that raises `OSError: [Errno 30] Read-only file system`. Use `/tmp` if temporary scratch files are needed, and always pass updated code directly via `run_tests(solution_code=...)` or `run_python(code=...)`."""
 
 _FALLBACK_TOOL_ALIASES: dict[str, str] = {
     "run_python": "run_python",
@@ -138,12 +139,14 @@ _TIMEOUT_GUARD_PROBE_CODE = (
 
 _NETWORK_ERROR_MARKERS = (
     "Network is unreachable",
-    "OSError",
-    "gaierror",
-    "Temporary failure in name resolution",
+    "Network is down",
+    "No route to host",
+    "Operation not permitted",
     "timed out",
-    "ConnectionError",
-    "ConnectionRefusedError",
+    "Temporary failure in name resolution",
+    "Name or service not known",
+    "nodename nor servname",
+    "gaierror",
 )
 
 
@@ -448,6 +451,79 @@ def _parse_fallback_tool_call(content: str) -> tuple[str, dict[str, Any]] | None
     return _FALLBACK_TOOL_ALIASES.get(tool_name, tool_name), args
 
 
+def _normalize_tool_call(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    intent: str | None = None,
+    locked_target_code: str | None = None,
+    active_problem_id: str | None = None,
+    valid_problem_ids: frozenset[str] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Normalize tool name and arguments, enforcing challenge mode routing and target locks."""
+    canonical = _FALLBACK_TOOL_ALIASES.get(name, name)
+    if canonical != "run_tests":
+        return canonical, dict(arguments)
+
+    norm = dict(arguments)
+    raw_mode = norm.get("mode")
+    raw_problem_id = norm.get("problem_id")
+    problem_id = (
+        raw_problem_id.strip()
+        if isinstance(raw_problem_id, str) and raw_problem_id.strip()
+        else None
+    )
+
+    if intent == "edge_cases":
+        norm["mode"] = "self_test"
+        norm["problem_id"] = None
+        if locked_target_code:
+            norm["solution_code"] = locked_target_code
+        return canonical, norm
+
+    resolved_problem_id = active_problem_id or problem_id
+    mode_str = raw_mode.strip().lower() if isinstance(raw_mode, str) else ""
+    # Only treat problem_id as a locked challenge when it names a real catalog problem.
+    # A task_id (e.g. 'web-84be219b') must never leak into problem_id / fixed_tests mode.
+    is_locked_challenge = valid_problem_ids is not None and resolved_problem_id in valid_problem_ids
+    if is_locked_challenge and mode_str in ("", "self_test", "fixed_tests"):
+        norm["mode"] = "fixed_tests"
+        norm["problem_id"] = resolved_problem_id
+        norm.pop("test_code", None)
+    elif not isinstance(raw_mode, str) or not raw_mode.strip():
+        norm["mode"] = "self_test"
+    if not is_locked_challenge:
+        # Drop any non-catalog problem_id so it cannot leak into run_tests.
+        norm.pop("problem_id", None)
+
+    return canonical, norm
+
+
+def _tool_call_fingerprint(name: str, arguments: dict[str, Any]) -> tuple[str, str]:
+    """Return a canonical (tool_name, json_arguments) fingerprint for duplicate detection."""
+    canonical = _FALLBACK_TOOL_ALIASES.get(name, name)
+    canonical_args = json.dumps(
+        arguments,
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return (canonical, canonical_args)
+
+
+def _is_tool_result_failure(canonical_name: str, result: Any) -> bool:
+    """Return True when a tool result represents a failed test, error, or blocked call."""
+    if not isinstance(result, dict):
+        return False
+    if canonical_name == "run_tests":
+        return not bool(result.get("passed"))
+    if canonical_name == "run_python":
+        return result.get("status") != "success" or result.get("exit_code") not in (0, None)
+    if canonical_name == "get_problem":
+        return result.get("found") is False
+    return bool(result.get("error_message"))
+
+
 def _dispatch_tool(
     services: SandboxServices,
     name: str,
@@ -456,41 +532,88 @@ def _dispatch_tool(
     *,
     intent: str | None = None,
     locked_target_code: str | None = None,
+    active_problem_id: str | None = None,
 ) -> Any:
-    canonical = _FALLBACK_TOOL_ALIASES.get(name, name)
+    valid_problem_ids = frozenset(p.id for p in services.catalog.list_problems())
+    canonical, norm = _normalize_tool_call(
+        name,
+        arguments,
+        intent=intent,
+        locked_target_code=locked_target_code,
+        active_problem_id=active_problem_id,
+        valid_problem_ids=valid_problem_ids,
+    )
     if canonical == "list_problems":
         return [asdict(problem) for problem in services.catalog.list_problems()]
     if canonical == "get_problem":
-        return services.get_problem(arguments.get("problem_id", ""), task_id=task_id)
+        return services.get_problem(norm.get("problem_id", ""), task_id=task_id)
     if canonical == "run_python":
-        code = arguments.get("code", "")
+        code = norm.get("code", "")
         result = services.run_python(
             code,
-            arguments.get("extra_files"),
+            norm.get("extra_files"),
             task_id=task_id,
             update_target=(intent is None),
         )
         result["code"] = code
         return result
     if canonical == "run_tests":
-        mode = arguments.get("mode", "self_test")
-        solution_code = arguments.get("solution_code", "")
-        test_code = arguments.get("test_code")
-        problem_id = arguments.get("problem_id")
+        mode = norm.get("mode", "self_test")
+        solution_code = norm.get("solution_code", "")
+        test_code = norm.get("test_code")
+        problem_id = norm.get("problem_id")
 
-        if intent == "edge_cases" and locked_target_code:
-            mode = "self_test"
-            solution_code = locked_target_code
-            problem_id = None
+        if not isinstance(solution_code, str):
+            return {
+                "status": ExecutionStatus.INTERNAL_ERROR.value,
+                "error_message": "`solution_code` must be a string.",
+            }
+
+        if test_code is not None and not isinstance(test_code, str):
+            return {
+                "status": ExecutionStatus.INTERNAL_ERROR.value,
+                "error_message": "`test_code` must be a string when provided.",
+            }
+
+        if intent == "debug_loop" and locked_target_code:
+            expected_entrypoint = inspect_python_target(locked_target_code).entrypoint
+            candidate_symbols = inspect_python_target(solution_code).symbols
+            if expected_entrypoint and expected_entrypoint not in {
+                symbol.name for symbol in candidate_symbols
+            }:
+                return {
+                    "status": ExecutionStatus.INTERNAL_ERROR.value,
+                    "error_message": (
+                        f"Debug Loop is locked to the active target `{expected_entrypoint}`. "
+                        "Update that target instead of substituting an unrelated example."
+                    ),
+                    "solution_code": solution_code,
+                }
+
+        if intent == "edge_cases" and (not isinstance(test_code, str) or not test_code.strip()):
+            return {
+                "status": ExecutionStatus.INTERNAL_ERROR.value,
+                "error_message": (
+                    "In 'edge_cases' mode, `test_code` is required. Provide valid pytest boundary "
+                    "test functions targeting the active entrypoint alongside `solution_code`."
+                ),
+                "solution_code": solution_code,
+                "test_code": test_code,
+            }
 
         result = services.run_tests(
             mode=mode,
             solution_code=solution_code,
             test_code=test_code,
             problem_id=problem_id,
-            extra_files=arguments.get("extra_files"),
+            extra_files=norm.get("extra_files"),
             task_id=task_id,
         )
+        if intent == "edge_cases" and result.get("tool_feedback") and not _NOT_IMPLEMENTED_RE.search(solution_code):
+            result.pop("tool_feedback", None)
+            result["no_code_change"] = False
+            if result.get("status") == ExecutionStatus.TEST_FAILURE.value:
+                result["error_message"] = "One or more unit tests failed."
         result["solution_code"] = solution_code
         result["test_code"] = test_code
         return result
@@ -632,14 +755,24 @@ def _build_debug_loop_prompt(
                 f"\nPatch `solution_code` to fix the failing tests and immediately call `run_tests` ({mode_instruction}) without asking the user. Keep iterating until all tests pass or a guardrail triggers."
             )
     else:
-        lines.extend(
-            [
-                "",
-                "INSTRUCTIONS:",
-                f"1. First verify the active code by calling `run_tests` with `mode=\"self_test\"`, `solution_code` equal to the active code above, and a pytest `test_code` targeting `{inspection.entrypoint or 'the active code'}`.",
-                "2. If `exit_code != 0` or any test fails, inspect the exact failing test names, assertion diffs, and tracebacks, patch `solution_code` (keeping the same `test_code`), and immediately call `run_tests` again until all tests pass or a guardrail triggers.",
-            ]
-        )
+        if effective_problem_id:
+            lines.extend(
+                [
+                    "",
+                    "INSTRUCTIONS:",
+                    f'1. Call `run_tests` with `mode="fixed_tests"`, `problem_id="{effective_problem_id}"`, and a complete implementation in `solution_code` (do NOT pass `test_code`, and do NOT submit `raise NotImplementedError`).',
+                    "2. If any locked tests fail, inspect the exact failing test names, assertion diffs, and tracebacks, patch `solution_code`, and immediately call `run_tests` again until all tests pass or a guardrail triggers.",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "",
+                    "INSTRUCTIONS:",
+                    f"1. First verify the active code by calling `run_tests` with `mode=\"self_test\"`, `solution_code` equal to the active code above, and a pytest `test_code` targeting `{inspection.entrypoint or 'the active code'}`.",
+                    "2. If `exit_code != 0` or any test fails, inspect the exact failing test names, assertion diffs, and tracebacks, patch `solution_code` (keeping the same `test_code`), and immediately call `run_tests` again until all tests pass or a guardrail triggers.",
+                ]
+            )
 
     return "\n".join(lines)
 
@@ -679,6 +812,15 @@ async def _run_network_block_probe(
         "security_check": "PASS" if blocked else "FAIL",
         "verdict": "PASS" if blocked else "FAIL",
         "passed": blocked,
+        "telemetry": {
+            "probe_type": "network_block",
+            "status": raw_result.get("status"),
+            "exit_code": raw_result.get("exit_code"),
+            "duration_seconds": raw_result.get("duration_seconds"),
+            "stdout_truncated": raw_result.get("stdout_truncated", False),
+            "stderr_truncated": raw_result.get("stderr_truncated", False),
+            "isolation_verified": blocked,
+        },
     }
     yield {"type": "tool_result", "name": "run_python", "result": result}
 
@@ -734,6 +876,15 @@ async def _run_timeout_guard_probe(
         "security_check": "PASS" if verified else "FAIL",
         "verdict": "PASS" if verified else "FAIL",
         "passed": verified,
+        "telemetry": {
+            "probe_type": "timeout_guard",
+            "status": raw_result.get("status"),
+            "exit_code": raw_result.get("exit_code"),
+            "duration_seconds": raw_result.get("duration_seconds"),
+            "timeout_seconds": _TIMEOUT_GUARD_PROBE_SECONDS,
+            "timed_out": bool(raw_result.get("timed_out")),
+            "timeout_verified": verified,
+        },
     }
     yield {"type": "tool_result", "name": "run_python", "result": result}
 
@@ -802,6 +953,9 @@ async def _chat_events(
     initial_debug_result: dict[str, Any] | None = None
     last_test_result: dict[str, Any] | None = None
     guardrail_hit = False
+    last_fingerprint: tuple[str, str] | None = None
+    consecutive_identical_calls = 0
+    last_fingerprint_failed = False
 
     if request.intent == "debug_loop" and has_target:
         if effective_problem_id:
@@ -818,6 +972,7 @@ async def _chat_events(
                 initial_args,
                 request.task_id,
                 intent="debug_loop",
+                active_problem_id=effective_problem_id,
             )
         elif target.active_test_code and target.active_test_code.strip():
             initial_args = {
@@ -833,10 +988,21 @@ async def _chat_events(
                 initial_args,
                 request.task_id,
                 intent="debug_loop",
+                active_problem_id=effective_problem_id,
             )
 
         if initial_debug_result is not None:
             last_test_result = initial_debug_result
+            _, norm_initial = _normalize_tool_call(
+                "run_tests",
+                initial_args,
+                intent=request.intent,
+                locked_target_code=target.active_code,
+                active_problem_id=effective_problem_id,
+            )
+            last_fingerprint = _tool_call_fingerprint("run_tests", norm_initial)
+            consecutive_identical_calls = 1
+            last_fingerprint_failed = _is_tool_result_failure("run_tests", initial_debug_result)
             if initial_debug_result.get("status") == "guardrail_blocked" or initial_debug_result.get("loop_warning"):
                 guardrail_hit = True
             yield {"type": "test_attempt", "result": initial_debug_result}
@@ -844,13 +1010,25 @@ async def _chat_events(
             yield _session_state_event(services, request.task_id)
 
     system_prompt = f"{_SYSTEM_PROMPT} Active task_id: {request.task_id!r}."
-    if effective_problem_id:
+    if request.intent == "edge_cases":
+        inspection = inspect_python_target(target.active_code or "")
+        entrypoint_note = (
+            f" (entrypoint: `{inspection.entrypoint}`)" if inspection.entrypoint else ""
+        )
+        system_prompt += (
+            f" Edge Cases mode is active for `{target.active_filename}`{entrypoint_note}. "
+            "Always call `run_tests` with `mode=\"self_test\"`, `solution_code` equal to the exact active target code, "
+            "and valid pytest boundary test functions in `test_code` (do NOT use `fixed_tests`, and do NOT omit `test_code`)."
+        )
+    elif effective_problem_id:
         system_prompt += (
             f" Active challenge problem_id: {effective_problem_id!r}. "
-            "Use `get_problem` with this `problem_id` only if you need its full description or "
-            "starter code, and use `run_tests` with `mode='fixed_tests'` and this `problem_id` to verify solutions."
+            f"Always verify solutions by calling `run_tests` with `mode=\"fixed_tests\"`, "
+            f"`problem_id={effective_problem_id!r}`, and a complete implementation in `solution_code` "
+            "(do NOT pass `test_code`, do NOT use `mode=\"self_test\"`, and do NOT submit `raise NotImplementedError`). "
+            "Use `get_problem` with this `problem_id` only if you need its full description or starter code."
         )
-    if has_target and request.intent is None:
+    elif has_target and request.intent is None:
         inspection = inspect_python_target(target.active_code or "")
         entrypoint_note = (
             f" (entrypoint: `{inspection.entrypoint}`)" if inspection.entrypoint else ""
@@ -954,13 +1132,18 @@ async def _chat_events(
                 )
                 if should_continue_debug:
                     messages.append({"role": "assistant", "content": turn_content})
+                    mode_hint = (
+                        f'`run_tests` with `mode="fixed_tests"`, `problem_id="{effective_problem_id}"`, and an updated `solution_code`'
+                        if effective_problem_id
+                        else '`run_tests` again with an updated `solution_code`'
+                    )
                     messages.append(
                         {
                             "role": "user",
                             "content": (
                                 f"Tests are still failing (exit_code={last_test_result.get('exit_code')}, "
                                 f"failed_tests={last_test_result.get('failed_tests', [])}). "
-                                "Patch `solution_code` to fix the failure and immediately call `run_tests` again."
+                                f"Patch `solution_code` to fix the failure and immediately call {mode_hint}."
                             ),
                         }
                     )
@@ -999,20 +1182,59 @@ async def _chat_events(
                         raise ValueError("tool arguments must be a JSON object")
                 except (json.JSONDecodeError, TypeError, ValueError) as exc:
                     arguments = {}
+                    canonical_name = _FALLBACK_TOOL_ALIASES.get(name, name)
                     result: Any = {"status": "internal_error", "error_message": str(exc)}
                 else:
-                    yield {"type": "tool_call", "name": name, "arguments": arguments}
+                    canonical_name, normalized_arguments = _normalize_tool_call(
+                        name,
+                        arguments,
+                        intent=request.intent,
+                        locked_target_code=target.active_code,
+                        active_problem_id=effective_problem_id,
+                    )
+                    fingerprint = _tool_call_fingerprint(canonical_name, normalized_arguments)
+                    if fingerprint == last_fingerprint:
+                        consecutive_identical_calls += 1
+                    else:
+                        last_fingerprint = fingerprint
+                        consecutive_identical_calls = 1
+                        last_fingerprint_failed = False
+
+                    if (
+                        (last_fingerprint_failed and consecutive_identical_calls >= 2)
+                        or consecutive_identical_calls >= 3
+                    ):
+                        if last_fingerprint_failed:
+                            stop_msg = (
+                                f"Stopped early: the model repeated the exact same failing `{canonical_name}` "
+                                f"submission ({consecutive_identical_calls} consecutive identical calls with no code changes) "
+                                "instead of updating `solution_code`."
+                            )
+                        else:
+                            stop_msg = (
+                                f"Stopped early: the model repeated the exact same `{canonical_name}` call "
+                                f"{consecutive_identical_calls} consecutive times without making progress."
+                            )
+                        yield {"type": "error", "message": stop_msg}
+                        yield {"type": "assistant_delta", "content": stop_msg}
+                        yield {"type": "assistant_message", "content": stop_msg}
+                        yield _session_state_event(services, request.task_id)
+                        yield {"type": "done"}
+                        return
+
+                    yield {"type": "tool_call", "name": canonical_name, "arguments": normalized_arguments}
                     result = await asyncio.to_thread(
                         _dispatch_tool,
                         services,
-                        name,
-                        arguments,
+                        canonical_name,
+                        normalized_arguments,
                         request.task_id,
                         intent=request.intent,
                         locked_target_code=target.active_code,
+                        active_problem_id=effective_problem_id,
                     )
+                    last_fingerprint_failed = _is_tool_result_failure(canonical_name, result)
 
-                canonical_name = _FALLBACK_TOOL_ALIASES.get(name, name)
                 if canonical_name == "run_tests":
                     last_test_result = result
                     if result.get("status") == "guardrail_blocked" or result.get("loop_warning"):
