@@ -110,7 +110,7 @@ Browser Web UI (127.0.0.1:8000)         VS Code (Copilot Agent / Cline)
 3. **Configure environment variables and launch the Web UI:**
    ```powershell
    $env:OPENAI_API_KEY = "your-api-key"
-   $env:OPENAI_BASE_URL = "[https://openrouter.ai/api/v1](https://openrouter.ai/api/v1)"
+   $env:OPENAI_BASE_URL = https://openrouter.ai/api/v1
    $env:SANDBOX_MODEL = "openrouter/free"
    .\.venv\Scripts\python.exe -m uvicorn sandbox_mcp.web_app:app --port 8000
    ```
