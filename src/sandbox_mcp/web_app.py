@@ -1,5 +1,6 @@
 """FastAPI chat and verification interface for the Docker-isolated coding sandbox."""
 
+import ast
 import asyncio
 from dataclasses import asdict
 import json
@@ -16,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from sandbox_mcp.models import ActiveTargetState, ExecutionStatus, SandboxRunner
 from sandbox_mcp.problems import ProblemNotFoundError
-from sandbox_mcp.server import SandboxServices, _NOT_IMPLEMENTED_RE
+from sandbox_mcp.server import STUB_OR_UNCHANGED_FEEDBACK, SandboxServices, _NOT_IMPLEMENTED_RE
 from sandbox_mcp.session import (
     extract_python_code_from_message,
     inspect_python_target,
@@ -29,7 +30,7 @@ CRITICAL RULES:
 1. NEVER show tool-call JSON blocks or `<placeholder>` snippets in your text reply. Always invoke the actual tool directly.
 2. When `run_tests` is called with `mode="self_test"`, you MUST provide BOTH `solution_code` and `test_code` (valid pytest functions).
 3. When a built-in challenge (`problem_id`) is active (for solving or debugging), ALWAYS call `run_tests` with `mode="fixed_tests"`, `problem_id`, and a complete, modified `solution_code` (do NOT pass `test_code`, do NOT use `mode="self_test"`, and do NOT submit `raise NotImplementedError`).
-4. Always operate strictly on the active target code for the current `task_id` when one is loaded. NEVER substitute an unrelated example (such as `is_palindrome`) when active target code exists.
+4. Always operate strictly on the active target code for the current `task_id` when one is loaded. NEVER substitute an unrelated function or problem when active target code exists.
 5. If a tool returns an error or failing test, DO NOT stop and ask the user to run the next step—immediately call the tool again with corrected arguments on the same `task_id` until it passes or a guardrail warning triggers.
 6. Only write a final plain-English summary AFTER all required tool calls have finished executing.
 7. `/workspace` is strictly mounted read-only inside the Docker sandbox. Never attempt to write files under `/workspace` (such as `/workspace/solution.py`) from inside `run_python`, as that raises `OSError: [Errno 30] Read-only file system`. Use `/tmp` if temporary scratch files are needed, and always pass updated code directly via `run_tests(solution_code=...)` or `run_python(code=...)`."""
@@ -609,11 +610,20 @@ def _dispatch_tool(
             extra_files=norm.get("extra_files"),
             task_id=task_id,
         )
-        if intent == "edge_cases" and result.get("tool_feedback") and not _NOT_IMPLEMENTED_RE.search(solution_code):
+        if intent == "edge_cases":
+            # Edge Cases locks `solution_code` to the active target as-is, so never flag
+            # `no_code_change` or instruct the model to rewrite `solution_code` (even for stubs).
             result.pop("tool_feedback", None)
             result["no_code_change"] = False
-            if result.get("status") == ExecutionStatus.TEST_FAILURE.value:
-                result["error_message"] = "One or more unit tests failed."
+            err_msg = result.get("error_message")
+            if isinstance(err_msg, str) and STUB_OR_UNCHANGED_FEEDBACK in err_msg:
+                cleaned = err_msg.replace(STUB_OR_UNCHANGED_FEEDBACK, "").strip()
+                if cleaned:
+                    result["error_message"] = cleaned
+                elif result.get("status") == ExecutionStatus.TEST_FAILURE.value:
+                    result["error_message"] = "One or more unit tests failed."
+                else:
+                    result.pop("error_message", None)
         result["solution_code"] = solution_code
         result["test_code"] = test_code
         return result
@@ -662,6 +672,44 @@ def _session_state_event(services: SandboxServices, task_id: str) -> dict[str, A
     return {"type": "session_state", **services.get_session_state(task_id)}
 
 
+def _is_unimplemented_stub(code: str | None) -> bool:
+    """Return True when code only defines stub functions (e.g., raise NotImplementedError)."""
+    if not code or not code.strip():
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return False
+    func_defs = [
+        node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    if not func_defs:
+        return False
+
+    saw_not_implemented = False
+    for func in func_defs:
+        for stmt in func.body:
+            if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+                if isinstance(stmt.value.value, str) or stmt.value.value is Ellipsis:
+                    continue
+            if isinstance(stmt, ast.Pass):
+                continue
+            if isinstance(stmt, ast.Raise):
+                exc = stmt.exc
+                if (
+                    (isinstance(exc, ast.Name) and exc.id == "NotImplementedError")
+                    or (
+                        isinstance(exc, ast.Call)
+                        and isinstance(exc.func, ast.Name)
+                        and exc.func.id == "NotImplementedError"
+                    )
+                ):
+                    saw_not_implemented = True
+                    continue
+            return False
+    return saw_not_implemented
+
+
 def _build_edge_cases_prompt(target: ActiveTargetState) -> str:
     inspection = inspect_python_target(target.active_code or "")
     lines = [
@@ -678,6 +726,12 @@ def _build_edge_cases_prompt(target: ActiveTargetState) -> str:
     elif inspection.syntax_error:
         lines.append(f"AST syntax error detected: {inspection.syntax_error}")
 
+    stub_note = (
+        "Note: the active target currently raises `NotImplementedError`, so tests are expected to fail; "
+        "run the boundary test suite once and summarize the test coverage and failures without trying to modify `solution_code`.\n"
+        if _NOT_IMPLEMENTED_RE.search(target.active_code or "")
+        else ""
+    )
     lines.extend(
         [
             "",
@@ -686,11 +740,11 @@ def _build_edge_cases_prompt(target: ActiveTargetState) -> str:
             target.active_code or "",
             "```",
             "",
-            "INSTRUCTIONS:",
+            stub_note + "INSTRUCTIONS:",
             f"1. Write a dedicated pytest test suite (`test_code`) targeting `{inspection.entrypoint or 'the active code'}` directly (`from solution import ...`).",
-            "2. Cover boundary cases: zero/empty inputs, negative values, single-element/minimal cases, duplicates, large inputs, and invalid types where appropriate.",
-            "3. Call `run_tests` with `mode=\"self_test\"`, `solution_code` set to the exact active target code above, and your generated `test_code`.",
-            "4. Do NOT substitute any unrelated problem (such as `is_palindrome`). Summarize the per-test results once executed.",
+            "2. Cover boundary cases matching the target's contract (zero/empty inputs, negative values, single-element/minimal cases, duplicates, nesting/ordering edge cases, and large inputs). Only assert `pytest.raises(TypeError)` or `ValueError` for invalid types if the target code or docstring explicitly validates types or documents raising that exception—do not invent runtime type-checking assertions for plain type hints.",
+            "3. Immediately call `run_tests` ONCE with `mode=\"self_test\"`, `solution_code` set to the exact active target code above, and `test_code` set to your generated pytest suite (NEVER omit `test_code`, and do NOT call `get_problem` or `list_problems`).",
+            "4. Do NOT substitute an unrelated function or problem, and do NOT modify `solution_code`. Once `run_tests` executes your `test_code`, summarize the per-test results even if tests fail.",
         ]
     )
     return "\n".join(lines)
@@ -947,6 +1001,29 @@ async def _chat_events(
         yield {"type": "done"}
         return
 
+    if request.intent == "edge_cases" and _is_unimplemented_stub(target.active_code):
+        inspection = inspect_python_target(target.active_code or "")
+        target_label = f"`{inspection.entrypoint}`" if inspection.entrypoint else "the active target"
+        action_hint = (
+            "Click **Solve** (or **Debug Loop**), or paste an implementation"
+            if (request.problem_id or target.problem_id)
+            else "Paste an implementation or run **Debug Loop**"
+        )
+        msg = (
+            f"Active target {target_label} is still an unimplemented stub (`raise NotImplementedError`). "
+            f"{action_hint} before running **Edge Cases** verification."
+        )
+        yield {
+            "type": "target_required",
+            "intent": request.intent,
+            "task_id": request.task_id,
+            "message": msg,
+        }
+        yield {"type": "assistant_delta", "content": msg}
+        yield {"type": "assistant_message", "content": msg}
+        yield {"type": "done"}
+        return
+
     base_url, model, api_key = _configured_model()
     effective_problem_id = request.problem_id or target.problem_id
 
@@ -1017,8 +1094,11 @@ async def _chat_events(
         )
         system_prompt += (
             f" Edge Cases mode is active for `{target.active_filename}`{entrypoint_note}. "
-            "Always call `run_tests` with `mode=\"self_test\"`, `solution_code` equal to the exact active target code, "
-            "and valid pytest boundary test functions in `test_code` (do NOT use `fixed_tests`, and do NOT omit `test_code`)."
+            "Override Rules 3 and 5 for this request: `solution_code` is LOCKED to the active target code as-is. "
+            "Always call `run_tests` ONCE with `mode=\"self_test\"`, `solution_code` equal to the exact active target code, "
+            "and valid pytest boundary test functions in `test_code` (do NOT use `fixed_tests`, do NOT omit `test_code`, "
+            "and do NOT call `get_problem` or `list_problems`). Even if tests fail (for example against a stub or buggy code), "
+            "do NOT modify `solution_code` or repeat the same `run_tests` call—summarize the per-test results."
         )
     elif effective_problem_id:
         system_prompt += (
@@ -1205,10 +1285,15 @@ async def _chat_events(
                         or consecutive_identical_calls >= 3
                     ):
                         if last_fingerprint_failed:
+                            next_action = (
+                                "instead of updating `test_code` or summarizing the results."
+                                if request.intent == "edge_cases"
+                                else "instead of updating `solution_code`."
+                            )
                             stop_msg = (
                                 f"Stopped early: the model repeated the exact same failing `{canonical_name}` "
                                 f"submission ({consecutive_identical_calls} consecutive identical calls with no code changes) "
-                                "instead of updating `solution_code`."
+                                f"{next_action}"
                             )
                         else:
                             stop_msg = (
@@ -1239,7 +1324,12 @@ async def _chat_events(
                     last_test_result = result
                     if result.get("status") == "guardrail_blocked" or result.get("loop_warning"):
                         guardrail_hit = True
-                    yield {"type": "test_attempt", "result": result}
+                    # Avoid polluting Execution Telemetry with pre-flight validation errors that never ran in Docker.
+                    if not (
+                        result.get("status") == ExecutionStatus.INTERNAL_ERROR.value
+                        and result.get("exit_code") is None
+                    ):
+                        yield {"type": "test_attempt", "result": result}
                 yield {"type": "tool_result", "name": canonical_name, "result": result}
                 if canonical_name in ("get_problem", "run_python", "run_tests"):
                     target = services.tracker.get_target(request.task_id)
@@ -1398,7 +1488,12 @@ def create_app(
         if request.intent not in ("network_block", "timeout_guard"):
             preview_target = _sync_request_target(request, services)
             has_target = bool(preview_target.active_code and preview_target.active_code.strip())
-            if not (request.intent in ("edge_cases", "debug_loop") and not has_target):
+            skip_model_check = (
+                request.intent in ("edge_cases", "debug_loop") and not has_target
+            ) or (
+                request.intent == "edge_cases" and _is_unimplemented_stub(preview_target.active_code)
+            )
+            if not skip_model_check:
                 _configured_model()
 
         async def event_stream() -> AsyncIterator[str]:
