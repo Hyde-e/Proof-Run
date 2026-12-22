@@ -43,6 +43,7 @@ class SandboxConfig:
     tmpfs_size: str = "32m"
     max_output_bytes: int = 16_384
     hard_output_limit_bytes: int = 262_144
+    staging_dir: str | None = None
 
 
 @dataclass(frozen=True)

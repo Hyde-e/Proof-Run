@@ -8,6 +8,7 @@ import pytest
 from sandbox_mcp.docker_runner import (
     DockerSandboxRunner,
     build_docker_run_command,
+    resolve_staging_dir,
     truncate_output,
     validate_relative_path,
 )
@@ -106,3 +107,48 @@ def test_stage_files_sets_container_readable_permissions(tmp_path: Path, monkeyp
     assert (tmp_path, 0o755) in chmod_calls
     assert (tmp_path / "pkg", 0o755) in chmod_calls
     assert (tmp_path / "pkg" / "helper.py", 0o644) in chmod_calls
+
+
+def test_resolve_staging_dir_prefers_explicit_and_env(tmp_path: Path, monkeypatch) -> None:
+    """Explicit config staging_dir and SANDBOX_STAGING_DIR override platform defaults."""
+    env_dir = tmp_path / "env_staging"
+    monkeypatch.setenv("SANDBOX_STAGING_DIR", str(env_dir))
+    assert resolve_staging_dir() == env_dir
+    assert env_dir.is_dir()
+
+    cfg_dir = tmp_path / "cfg_staging"
+    assert resolve_staging_dir(str(cfg_dir)) == cfg_dir
+    assert cfg_dir.is_dir()
+
+
+def test_resolve_staging_dir_defaults_under_home_on_linux(tmp_path: Path, monkeypatch) -> None:
+    """On Linux without overrides, staging lives under ~/.cache/proof-run for Docker Desktop."""
+    monkeypatch.delenv("SANDBOX_STAGING_DIR", raising=False)
+    monkeypatch.setattr("sandbox_mcp.docker_runner.sys.platform", "linux")
+    monkeypatch.setattr("sandbox_mcp.docker_runner.Path.home", lambda: tmp_path)
+
+    resolved = resolve_staging_dir()
+    assert resolved == tmp_path / ".cache" / "proof-run"
+    assert resolved.is_dir()
+
+
+def test_build_result_classifies_mounts_denied_as_docker_unavailable() -> None:
+    """Docker exit 125 with mounts denied must not be reported as user code runtime error."""
+    runner = DockerSandboxRunner()
+    result = runner._build_result(
+        exit_code=125,
+        stdout_text="",
+        stderr_text=(
+            "docker: Error response from daemon: mounts denied:\n"
+            "The path /tmp/sandbox_abc is not shared from the host."
+        ),
+        duration=0.1,
+        timed_out=False,
+        output_overflow=False,
+        oom_killed=False,
+        stdout_trunc=False,
+        stderr_trunc=False,
+    )
+    assert result.status == ExecutionStatus.DOCKER_UNAVAILABLE
+    assert result.error_message is not None
+    assert "SANDBOX_STAGING_DIR" in result.error_message

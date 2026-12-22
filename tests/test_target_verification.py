@@ -506,6 +506,7 @@ def test_edge_cases_mode_binds_to_active_fibonacci_and_blocks_drift(monkeypatch)
         events = _parse_sse_events("".join(resp.iter_text()))
 
     assert "def fibonacci(n: int) -> int" in captured_prompts[0]
+    assert "do not invent runtime type-checking assertions" in captured_prompts[0]
     assert len(runner.calls) == 1
     assert "def fibonacci" in runner.calls[0]["files"]["solution.py"]
     assert "is_palindrome" not in runner.calls[0]["files"]["solution.py"]
@@ -741,3 +742,151 @@ def test_network_probe_does_not_treat_unrelated_oserror_as_isolation() -> None:
     assert probe["security_check"] == "FAIL"
     assert probe["telemetry"]["status"] == "runtime_error"
     assert probe["telemetry"]["isolation_verified"] is False
+
+
+def test_edge_cases_requires_implementation_for_unimplemented_stub(monkeypatch) -> None:
+    """Edge Cases on a starter stub (raise NotImplementedError) must not run failing tests."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    runner = _TargetAwareMockRunner()
+    client = TestClient(create_app(runner=runner))
+    client.post("/api/session/bracket-stub", json={"problem_id": "valid_brackets"})
+
+    with client.stream(
+        "POST",
+        "/api/chat/stream",
+        json={
+            "task_id": "bracket-stub",
+            "problem_id": "valid_brackets",
+            "message": "Execute Edge Cases verification on the current sandbox target.",
+            "intent": "edge_cases",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        events = _parse_sse_events("".join(resp.iter_text()))
+
+    types = [e["type"] for e in events]
+    assert "target_required" in types
+    assert "test_attempt" not in types
+    msg = next(e["content"] for e in events if e["type"] == "assistant_message")
+    assert "unimplemented stub" in msg
+    assert "Solve" in msg
+    assert runner.calls == []
+
+
+def test_edge_cases_on_buggy_code_does_not_loop_or_emit_preflight_attempt(monkeypatch) -> None:
+    """Edge Cases on an actual implementation handles missing test_code and failing tests cleanly."""
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("SANDBOX_MODEL", "test-model")
+
+    buggy_code = "def is_palindrome(text: str) -> bool:\n    # BUGGY\n    return False\n"
+    round_num = 0
+    captured_tool_results: list[dict[str, Any]] = []
+
+    def model_response(request: httpx.Request) -> httpx.Response:
+        nonlocal round_num
+        round_num += 1
+        body = json.loads(request.content)
+        for msg in body["messages"]:
+            if msg.get("role") == "tool":
+                captured_tool_results.append(json.loads(msg["content"]))
+
+        if round_num == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_missing_tests",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_tests",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "mode": "self_test",
+                                                    "solution_code": buggy_code,
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        if round_num == 2:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_edge_buggy",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "run_tests",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "mode": "self_test",
+                                                    "solution_code": buggy_code,
+                                                    "test_code": "from solution import is_palindrome\n\ndef test_empty():\n    assert is_palindrome('') is True\n",
+                                                }
+                                            ),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Edge-case test failed on empty string.",
+                            "tool_calls": [],
+                        }
+                    }
+                ]
+            },
+        )
+
+    runner = _TargetAwareMockRunner()
+    client = TestClient(create_app(runner=runner, model_transport=httpx.MockTransport(model_response)))
+    client.post("/api/session/pal-edge", json={"code": buggy_code})
+
+    res = client.post(
+        "/api/chat",
+        json={
+            "task_id": "pal-edge",
+            "message": "Execute Edge Cases verification on the current sandbox target.",
+            "intent": "edge_cases",
+        },
+    )
+    assert res.status_code == 200
+    events = res.json()["events"]
+    errors = [e["message"] for e in events if e["type"] == "error"]
+    assert errors == []
+
+    attempts = [e["result"] for e in events if e["type"] == "test_attempt"]
+    assert len(attempts) == 1
+    assert attempts[0]["no_code_change"] is False
+    assert "tool_feedback" not in attempts[0]
+    assert "You must provide a complete, modified implementation" not in (attempts[0].get("error_message") or "")
+    assert attempts[0]["passed"] is False
+    assert len(captured_tool_results) >= 1

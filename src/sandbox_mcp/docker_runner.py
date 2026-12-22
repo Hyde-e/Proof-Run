@@ -3,6 +3,7 @@
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,11 +20,38 @@ _DOCKER_DAEMON_MARKERS = (
     "docker_cli",
     "is the docker daemon running",
 )
+_DOCKER_MOUNT_MARKERS = (
+    "mounts denied",
+    "is not shared from the host",
+)
 _DOCKER_IMAGE_MARKERS = (
     "unable to find image",
     "no such image",
     "pull access denied",
 )
+
+
+def resolve_staging_dir(configured_dir: str | None = None) -> Path | None:
+    """Choose a host directory for staging sandbox workspaces that Docker can bind-mount.
+
+    Docker Desktop on Linux shares /home by default rather than /tmp, so on Linux we
+    prefer a directory under the user's home unless overridden.
+    """
+    explicit = (configured_dir or os.environ.get("SANDBOX_STAGING_DIR") or "").strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    if sys.platform.startswith("linux"):
+        try:
+            home_cache = Path.home() / ".cache" / "proof-run"
+            home_cache.mkdir(parents=True, exist_ok=True)
+            return home_cache
+        except OSError:
+            return None
+
+    return None
 
 
 def validate_relative_path(raw_path: str) -> PurePosixPath:
@@ -196,8 +224,11 @@ class DockerSandboxRunner:
         container_name = f"sandbox-run-{uuid.uuid4().hex[:12]}"
 
         try:
+            staging_dir = resolve_staging_dir(self.config.staging_dir)
             with tempfile.TemporaryDirectory(
-                prefix="sandbox_", ignore_cleanup_errors=True
+                prefix="sandbox_",
+                dir=staging_dir,
+                ignore_cleanup_errors=True,
             ) as tmp_dir:
                 workspace = Path(tmp_dir)
                 self._stage_files(workspace, files)
@@ -420,6 +451,21 @@ class DockerSandboxRunner:
                 stdout_truncated=stdout_trunc,
                 stderr_truncated=stderr_trunc,
                 error_message="Docker Desktop is not running. Start Docker Desktop and try again.",
+            )
+
+        if exit_code == 125 and any(m in lower_err for m in _DOCKER_MOUNT_MARKERS):
+            return ExecutionResult(
+                status=ExecutionStatus.DOCKER_UNAVAILABLE,
+                exit_code=exit_code,
+                stdout=stdout_text,
+                stderr=stderr_text,
+                duration_seconds=duration,
+                stdout_truncated=stdout_trunc,
+                stderr_truncated=stderr_trunc,
+                error_message=(
+                    "Docker refused to mount the workspace staging directory. "
+                    "Configure Docker Desktop File Sharing or set SANDBOX_STAGING_DIR to a shared path."
+                ),
             )
 
         if any(m in lower_err for m in _DOCKER_IMAGE_MARKERS):
