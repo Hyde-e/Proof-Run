@@ -441,6 +441,6 @@ class SessionTracker:
         return (
             f"Loop guardrail triggered after {consecutive_failures} consecutive failed "
             "attempts. Automated retries are paused. Summarize what you tried, explain "
-            "the exact failure to the student, and ask how to proceed. Call "
-            "reset_attempts only when the user explicitly asks to resume retries."
+            "the exact failure to the student, and ask how to proceed. Do not retry "
+            "this task unless the user starts a genuinely new task/session."
         )

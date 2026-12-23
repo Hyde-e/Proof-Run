@@ -459,11 +459,6 @@ def create_server(
             task_id=task_id,
         )
 
-    @server.tool()
-    def reset_attempts(task_id: str | None = None) -> dict[str, str]:
-        """Reset retry counters and test-integrity tracking before starting a new task."""
-        return services.reset_attempts(task_id)
-
     return server
 
 

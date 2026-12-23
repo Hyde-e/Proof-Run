@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, replace
 from enum import Enum
+import json
+from pathlib import Path
 import re
 
 from sandbox_mcp.models import ExecutionResult, ExecutionStatus, SandboxRunner
@@ -55,6 +57,16 @@ PYTEST_COMMAND = [
     "no:cacheprovider",
     "--color=no",
 ]
+FIXED_PYTEST_COMMAND = [
+    *PYTEST_COMMAND,
+    "-c",
+    "/dev/null",
+    "--rootdir=/workspace",
+    "--noconftest",
+    "-p",
+    "sandbox_fixed_result_plugin",
+]
+_FIXED_RESULT_MARKER = "SANDBOX_FIXED_TEST_REPORT="
 
 _SYNTAX_MARKERS = ("SyntaxError:", "IndentationError:", "TabError:")
 _VERBOSE_LINE_RE = re.compile(
@@ -136,6 +148,7 @@ class TestRunResult:
     error_count: int
     total_tests: int
     skipped_count: int = 0
+    result_verified: bool = False
 
     @property
     def all_passed(self) -> bool:
@@ -144,6 +157,14 @@ class TestRunResult:
             and self.total_tests > 0
             and self.failed_count == 0
             and self.error_count == 0
+            and (
+                self.mode != TestMode.FIXED_TESTS
+                or (
+                    self.execution.exit_code == 0
+                    and self.result_verified
+                    and self.skipped_count == 0
+                )
+            )
         )
 
 
@@ -245,6 +266,75 @@ def _merge_extra_files(
     return merged
 
 
+def _parse_fixed_test_report(
+    stdout: str,
+    expected_nodeids: list[str],
+) -> tuple[list[str], list[str], list[str], int] | None:
+    """Validate the fixed-suite plugin's structured report against locked identities."""
+    report_lines = [
+        line[len(_FIXED_RESULT_MARKER):]
+        for line in stdout.splitlines()
+        if line.startswith(_FIXED_RESULT_MARKER)
+    ]
+    if len(report_lines) != 1:
+        return None
+
+    try:
+        report = json.loads(report_lines[0])
+    except (TypeError, json.JSONDecodeError):
+        return None
+    if not isinstance(report, dict) or set(report) != {"collected", "results"}:
+        return None
+
+    collected = report["collected"]
+    results = report["results"]
+    if (
+        not isinstance(collected, list)
+        or not all(isinstance(nodeid, str) for nodeid in collected)
+        or not isinstance(results, list)
+    ):
+        return None
+    if len(collected) != len(set(collected)):
+        return None
+    if set(collected) != set(expected_nodeids) or len(collected) != len(expected_nodeids):
+        return None
+
+    outcome_by_nodeid: dict[str, str] = {}
+    for record in results:
+        if (
+            not isinstance(record, dict)
+            or set(record) != {"nodeid", "outcome"}
+            or not isinstance(record["nodeid"], str)
+            or not isinstance(record["outcome"], str)
+            or record["outcome"] not in {"PASSED", "FAILED", "SKIPPED", "ERROR"}
+        ):
+            return None
+        nodeid = record["nodeid"]
+        if nodeid in outcome_by_nodeid:
+            return None
+        outcome_by_nodeid[nodeid] = record["outcome"]
+
+    if set(outcome_by_nodeid) != set(expected_nodeids):
+        return None
+
+    passed = sorted(
+        nodeid.split("::")[-1]
+        for nodeid, outcome in outcome_by_nodeid.items()
+        if outcome == "PASSED"
+    )
+    failed = sorted(
+        nodeid.split("::")[-1]
+        for nodeid, outcome in outcome_by_nodeid.items()
+        if outcome in {"FAILED", "ERROR"}
+    )
+    skipped = sorted(
+        nodeid.split("::")[-1]
+        for nodeid, outcome in outcome_by_nodeid.items()
+        if outcome == "SKIPPED"
+    )
+    return passed, failed, skipped, len(outcome_by_nodeid)
+
+
 class PytestTestRunner:
     """Runs Python unit tests inside the sandbox in self_test or fixed_tests mode."""
 
@@ -300,29 +390,116 @@ class PytestTestRunner:
             )
 
         try:
+            if extra_files:
+                raise ValueError("extra_files are not allowed in fixed_tests mode.")
             validate_extra_files(
                 extra_files,
                 max_file_count=self.max_extra_files,
                 max_total_bytes=self.max_extra_bytes,
             )
             problem = self.catalog.get_problem(problem_id)
+            if not problem.test_names or len(problem.test_names) != len(set(problem.test_names)):
+                raise ValueError(
+                    "The locked problem suite must contain unique top-level test names."
+                )
             files = _merge_extra_files(
-                {"solution.py": solution_code, "test_solution.py": problem.test_code},
+                {
+                    "solution.py": solution_code,
+                    "test_solution.py": problem.test_code,
+                    "sandbox_fixed_result_plugin.py": Path(__file__)
+                    .with_name("fixed_test_report_plugin.py")
+                    .read_text(encoding="utf-8"),
+                },
                 extra_files,
             )
         except (ProblemNotFoundError, ValueError) as exc:
             return self._validation_error(TestMode.FIXED_TESTS, problem_id, str(exc))
 
-        return self._execute_and_parse(TestMode.FIXED_TESTS, problem.id, files)
+        expected_nodeids = [
+            f"test_solution.py::{name}" for name in problem.test_names
+        ]
+        return self._execute_and_parse(
+            TestMode.FIXED_TESTS,
+            problem.id,
+            files,
+            expected_nodeids=expected_nodeids,
+        )
 
     def _execute_and_parse(
         self,
         mode: TestMode,
         problem_id: str | None,
         files: dict[str, str],
+        expected_nodeids: list[str] | None = None,
     ) -> TestRunResult:
-        raw_exec = self.sandbox.run(files=files, command=PYTEST_COMMAND)
+        command = FIXED_PYTEST_COMMAND if mode == TestMode.FIXED_TESTS else PYTEST_COMMAND
+        raw_exec = self.sandbox.run(files=files, command=command)
         classified = _classify_pytest_result(raw_exec)
+        if mode == TestMode.FIXED_TESTS:
+            report = _parse_fixed_test_report(
+                classified.stdout,
+                expected_nodeids or [],
+            )
+            if (
+                report is None
+                or classified.stdout_truncated
+                or classified.stderr_truncated
+            ):
+                if classified.status == ExecutionStatus.SUCCESS:
+                    classified = replace(
+                        classified,
+                        status=ExecutionStatus.TEST_FAILURE,
+                        error_message=(
+                            "Locked pytest results were missing, malformed, incomplete, "
+                            "unexpected, skipped, or did not match the required tests."
+                        ),
+                    )
+                return TestRunResult(
+                    mode=mode,
+                    problem_id=problem_id,
+                    execution=classified,
+                    passed_tests=[],
+                    failed_tests=[],
+                    errored_tests=[],
+                    passed_count=0,
+                    failed_count=0,
+                    error_count=1,
+                    total_tests=0,
+                    skipped_count=0,
+                    result_verified=False,
+                )
+
+            passed, failed, skipped, total = report
+            if (
+                classified.status != ExecutionStatus.SUCCESS
+                or classified.exit_code != 0
+                or failed
+                or skipped
+                or total != len(expected_nodeids)
+            ):
+                classified = replace(
+                    classified,
+                    status=ExecutionStatus.TEST_FAILURE,
+                    error_message=(
+                        classified.error_message
+                        or "One or more locked tests did not pass."
+                    ),
+                )
+            return TestRunResult(
+                mode=mode,
+                problem_id=problem_id,
+                execution=classified,
+                passed_tests=passed,
+                failed_tests=failed,
+                errored_tests=[],
+                passed_count=len(passed),
+                failed_count=len(failed),
+                error_count=0,
+                total_tests=total,
+                skipped_count=len(skipped),
+                result_verified=total == len(expected_nodeids),
+            )
+
         parsed = parse_pytest_output(classified.stdout)
         return TestRunResult(
             mode=mode,

@@ -55,6 +55,24 @@ def test_fixed_tests_mode_palindrome_in_docker(pytest_runner: PytestTestRunner) 
     assert good.passed_count == 4
 
 
+def test_fixed_tests_ignores_pytest_looking_solution_output(
+    pytest_runner: PytestTestRunner,
+) -> None:
+    """Solution-printed pytest summaries cannot override actual locked-test failures."""
+    fake_summary_solution = (
+        "def is_palindrome(text: str) -> bool:\n"
+        "    print('test_solution.py::test_ignores_case_spaces_and_punctuation PASSED')\n"
+        "    print('=== 4 passed in 0.01s ===')\n"
+        "    return text == text[::-1]\n"
+    )
+
+    result = pytest_runner.run_fixed_tests(fake_summary_solution, "palindrome")
+
+    assert result.execution.status == ExecutionStatus.TEST_FAILURE
+    assert result.all_passed is False
+    assert "test_ignores_case_spaces_and_punctuation" in result.failed_tests
+
+
 def test_pytest_infinite_loop_hits_sandbox_timeout() -> None:
     """Even unit tests running inside pytest cannot hang the host machine."""
     fast_timeout_runner = PytestTestRunner(
