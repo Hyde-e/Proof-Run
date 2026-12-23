@@ -1,6 +1,7 @@
 """Unit tests for ProblemCatalog, PytestTestRunner, and SessionTracker."""
 
 import logging
+import json
 
 import pytest
 
@@ -194,12 +195,36 @@ def test_pytest_runner_classifies_syntax_error_in_stdout() -> None:
 
 
 def test_fixed_tests_mode_uses_locked_tests_and_blocks_overwrite() -> None:
-    """fixed_tests mode must load locked tests and block overwriting test_solution.py."""
+    """fixed_tests mode must reject submitted files and verify the locked suite."""
     fake = _FakeSandbox(
         ExecutionResult(
             status=ExecutionStatus.SUCCESS,
             exit_code=0,
-            stdout="test_solution.py::test_simple_palindromes PASSED\n=== 1 passed in 0.01s ===",
+            stdout=(
+                "SANDBOX_FIXED_TEST_REPORT="
+                + json.dumps(
+                    {
+                        "collected": [
+                            "test_solution.py::test_simple_palindromes",
+                            "test_solution.py::test_non_palindromes",
+                            "test_solution.py::test_ignores_case_spaces_and_punctuation",
+                            "test_solution.py::test_numbers_and_edge_cases",
+                        ],
+                        "results": [
+                            {
+                                "nodeid": f"test_solution.py::{name}",
+                                "outcome": "PASSED",
+                            }
+                            for name in (
+                                "test_simple_palindromes",
+                                "test_non_palindromes",
+                                "test_ignores_case_spaces_and_punctuation",
+                                "test_numbers_and_edge_cases",
+                            )
+                        ],
+                    }
+                )
+            ),
             stderr="",
             duration_seconds=0.1,
         )
@@ -212,6 +237,7 @@ def test_fixed_tests_mode_uses_locked_tests_and_blocks_overwrite() -> None:
         extra_files={"test_solution.py": "def test_fake(): assert True"},
     )
     assert blocked.execution.status == ExecutionStatus.INTERNAL_ERROR
+    assert "extra_files are not allowed" in (blocked.execution.error_message or "")
 
     ok = runner.run_fixed_tests(
         solution_code="def is_palindrome(t): return True",
@@ -220,6 +246,213 @@ def test_fixed_tests_mode_uses_locked_tests_and_blocks_overwrite() -> None:
     assert ok.mode == TestMode.FIXED_TESTS
     assert ok.problem_id == "palindrome"
     assert "from solution import is_palindrome" in fake.last_files["test_solution.py"]
+    assert ok.all_passed is True
+    assert ok.result_verified is True
+    assert "sandbox_fixed_result_plugin.py" in fake.last_files
+    assert "--noconftest" in fake.last_command
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "conftest.py",
+        "nested/conftest.py",
+        "pytest.ini",
+        "nested/pytest.ini",
+        "pyproject.toml",
+        "nested/pyproject.toml",
+        "tox.ini",
+        "nested/tox.ini",
+        "setup.cfg",
+        "nested/setup.cfg",
+        "sitecustomize.py",
+        "nested/sitecustomize.py",
+        "pytest_plugins.py",
+        "nested/pytest_plugins.py",
+    ],
+)
+def test_fixed_tests_rejects_all_submitted_extra_files(path: str) -> None:
+    """No extra file can alter pytest configuration, hooks, imports, or reporting."""
+    fake = _FakeSandbox(
+        ExecutionResult(
+            status=ExecutionStatus.SUCCESS,
+            exit_code=0,
+            stdout="",
+            stderr="",
+            duration_seconds=0.1,
+        )
+    )
+    runner = PytestTestRunner(sandbox=fake)
+
+    result = runner.run_fixed_tests(
+        "def is_palindrome(value): return True",
+        "palindrome",
+        extra_files={path: "pytest_plugins = ['malicious']"},
+    )
+
+    assert result.execution.status == ExecutionStatus.INTERNAL_ERROR
+    assert "extra_files are not allowed" in (result.execution.error_message or "")
+    assert fake.last_files == {}
+
+
+def _fixed_report(
+    names: list[str],
+    *,
+    outcomes: list[str] | None = None,
+    collected: list[str] | None = None,
+) -> str:
+    nodeids = [f"test_solution.py::{name}" for name in names]
+    return "SANDBOX_FIXED_TEST_REPORT=" + json.dumps(
+        {
+            "collected": collected if collected is not None else nodeids,
+            "results": [
+                {"nodeid": nodeid, "outcome": outcome}
+                for nodeid, outcome in zip(
+                    nodeids,
+                    outcomes or ["PASSED"] * len(nodeids),
+                )
+            ],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "stdout,exit_code",
+    [
+        (
+            "test_solution.py::test_simple_palindromes PASSED\n"
+            "=== 4 passed in 0.01s ===",
+            0,
+        ),
+        (
+            _fixed_report(["test_simple_palindromes"]),
+            0,
+        ),
+        (
+            "SANDBOX_FIXED_TEST_REPORT="
+            + json.dumps(
+                {
+                    "collected": [
+                        "test_solution.py::test_simple_palindromes",
+                        "test_solution.py::test_non_palindromes",
+                        "test_solution.py::test_ignores_case_spaces_and_punctuation",
+                        "test_solution.py::test_numbers_and_edge_cases",
+                    ],
+                    "results": [],
+                }
+            ),
+            0,
+        ),
+        ("SANDBOX_FIXED_TEST_REPORT={malformed", 0),
+        (
+            _fixed_report(
+                [
+                    "test_simple_palindromes",
+                    "test_non_palindromes",
+                    "test_ignores_case_spaces_and_punctuation",
+                    "test_numbers_and_edge_cases",
+                ],
+                outcomes=["PASSED", "PASSED", "SKIPPED", "PASSED"],
+            ),
+            0,
+        ),
+        (
+            _fixed_report(
+                [
+                    "test_simple_palindromes",
+                    "test_non_palindromes",
+                    "test_ignores_case_spaces_and_punctuation",
+                    "test_numbers_and_edge_cases",
+                ]
+            )
+            + "\n"
+            + _fixed_report(
+                [
+                    "test_simple_palindromes",
+                    "test_non_palindromes",
+                    "test_ignores_case_spaces_and_punctuation",
+                    "test_numbers_and_edge_cases",
+                ]
+            ),
+            0,
+        ),
+        (
+            _fixed_report(
+                [
+                    "test_simple_palindromes",
+                    "test_non_palindromes",
+                    "test_ignores_case_spaces_and_punctuation",
+                    "test_numbers_and_edge_cases",
+                ],
+                collected=[
+                    "test_solution.py::test_simple_palindromes",
+                    "test_solution.py::test_non_palindromes",
+                    "test_solution.py::test_ignores_case_spaces_and_punctuation",
+                    "test_solution.py::unexpected_test",
+                ],
+            ),
+            0,
+        ),
+        (
+            _fixed_report(
+                [
+                    "test_simple_palindromes",
+                    "test_non_palindromes",
+                    "test_ignores_case_spaces_and_punctuation",
+                    "test_numbers_and_edge_cases",
+                ]
+            ),
+            1,
+        ),
+    ],
+)
+def test_fixed_tests_fail_closed_on_untrusted_or_incomplete_results(
+    stdout: str,
+    exit_code: int,
+) -> None:
+    """Stdout alone, missing identities, skips, and nonzero exits never pass."""
+    fake = _FakeSandbox(
+        ExecutionResult(
+            status=ExecutionStatus.SUCCESS if exit_code == 0 else ExecutionStatus.RUNTIME_ERROR,
+            exit_code=exit_code,
+            stdout=stdout,
+            stderr="",
+            duration_seconds=0.1,
+        )
+    )
+    result = PytestTestRunner(sandbox=fake).run_fixed_tests(
+        "def is_palindrome(value): return True",
+        "palindrome",
+    )
+
+    assert result.all_passed is False
+
+
+def test_fixed_tests_accepts_only_complete_exact_passing_report() -> None:
+    names = [
+        "test_simple_palindromes",
+        "test_non_palindromes",
+        "test_ignores_case_spaces_and_punctuation",
+        "test_numbers_and_edge_cases",
+    ]
+    fake = _FakeSandbox(
+        ExecutionResult(
+            status=ExecutionStatus.SUCCESS,
+            exit_code=0,
+            stdout=_fixed_report(names),
+            stderr="",
+            duration_seconds=0.1,
+        )
+    )
+
+    result = PytestTestRunner(sandbox=fake).run_fixed_tests(
+        "def is_palindrome(value): return True",
+        "palindrome",
+    )
+
+    assert result.all_passed is True
+    assert result.passed_count == 4
+    assert result.passed_tests == sorted(names)
 
 
 def test_session_tracker_loop_guardrail_and_test_integrity() -> None:

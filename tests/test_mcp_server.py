@@ -56,8 +56,8 @@ def _extract_payload(call_result: Any) -> Any:
     return json.loads(text)
 
 
-def test_mcp_server_exposes_all_expected_tools() -> None:
-    """MCPServer must register all 6 sandbox and problem-catalog tools."""
+def test_mcp_server_exposes_tools_without_guardrail_reset() -> None:
+    """Model-visible MCP tools must not include a guardrail reset operation."""
     server = create_server(runner=_StubRunner())
 
     async def _check() -> list[str]:
@@ -71,12 +71,11 @@ def test_mcp_server_exposes_all_expected_tools() -> None:
         "get_problem",
         "run_python",
         "run_tests",
-        "reset_attempts",
     }
 
 
 def test_mcp_server_dual_mode_and_guardrails() -> None:
-    """Verify fixed_tests lock, self_test retries, loop_warning, and reset_attempts."""
+    """Verify locked tests, retry blocking, and fresh-task retry state."""
     server = create_server(runner=_StubRunner(), max_consecutive_failures=2)
 
     async def _scenario() -> None:
@@ -129,22 +128,34 @@ def test_mcp_server_dual_mode_and_guardrails() -> None:
             if attempt == 2:
                 assert fail["loop_warning"] is not None
 
-        # Reset and verify counter starts cleanly from 1 again
-        await server.call_tool("reset_attempts", {"task_id": "demo"})
-        after_reset = _extract_payload(
+        # A model cannot reset the blocked task; a genuinely new task gets fresh state.
+        blocked_again = _extract_payload(
+            await server.call_tool(
+                "run_tests",
+                {
+                    "mode": "self_test",
+                    "solution_code": "def f(): return False",
+                    "test_code": "def test_one(): assert True",
+                    "task_id": "demo",
+                },
+            )
+        )
+        assert blocked_again["status"] == "guardrail_blocked"
+
+        fresh_task = _extract_payload(
             await server.call_tool(
                 "run_tests",
                 {
                     "mode": "self_test",
                     "solution_code": "def f(): return True",
                     "test_code": "def test_one(): assert True",
-                    "task_id": "demo",
+                    "task_id": "demo-new-task",
                 },
             )
         )
-        assert after_reset["passed"] is True
-        assert after_reset["attempt_number"] == 1
-        assert after_reset["loop_warning"] is None
+        assert fresh_task["passed"] is True
+        assert fresh_task["attempt_number"] == 1
+        assert fresh_task["loop_warning"] is None
 
         # Standalone run_python
         py_res = _extract_payload(

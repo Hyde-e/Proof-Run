@@ -593,14 +593,16 @@ def test_debug_loop_autonomous_patch_records_attempts_and_diffs(monkeypatch) -> 
     runner = _TargetAwareMockRunner()
     app = create_app(runner=runner, model_transport=httpx.MockTransport(model_response))
     services: SandboxServices = app.state.sandbox_services
+    client = TestClient(app)
+    client.get("/api/session/debug-task")
+    scoped_task_id = f"web:{client.cookies.get('sandbox_session')}:debug-task"
     services.set_active_target(
-        "debug-task",
+        scoped_task_id,
         buggy_fib,
         filename="solution.py",
         active_test_code=fib_tests,
     )
 
-    client = TestClient(app)
     res = client.post(
         "/api/chat",
         json={

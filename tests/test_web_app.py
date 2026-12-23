@@ -1,16 +1,18 @@
 """Tests for shared service guardrails and the FastAPI web endpoints."""
 
 import json
+import base64
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi.testclient import TestClient
 import httpx
+import pytest
 
 from sandbox_mcp.models import ExecutionResult, ExecutionStatus
 from sandbox_mcp.server import SandboxServices
-from sandbox_mcp.web_app import create_app
+from sandbox_mcp.web_app import _dispatch_tool, create_app
 
 
 class _FakeRunner:
@@ -73,6 +75,33 @@ def test_services_enforce_loop_guardrail_until_reset() -> None:
     )
     assert resumed["attempt_number"] == 1
     assert runner.calls == 2
+
+
+def test_model_tool_dispatch_cannot_reset_guardrails() -> None:
+    services = SandboxServices(runner=_FakeRunner(), max_consecutive_failures=1)
+    services.run_tests(
+        mode="self_test",
+        solution_code="FAIL",
+        test_code="def test_value(): assert True",
+        task_id="model-reset",
+    )
+
+    forged_reset = _dispatch_tool(
+        services,
+        "reset_attempts",
+        {},
+        "model-reset",
+    )
+    still_blocked = services.run_tests(
+        mode="self_test",
+        solution_code="PASS",
+        test_code="def test_value(): assert True",
+        task_id="model-reset",
+    )
+
+    assert forged_reset["status"] == "internal_error"
+    assert "Unknown tool" in forged_reset["error_message"]
+    assert still_blocked["status"] == "guardrail_blocked"
 
 
 def test_run_python_rejects_extra_files_before_staging() -> None:
@@ -167,4 +196,68 @@ def test_web_health_problems_reset_and_chat(monkeypatch) -> None:
     assert chat.status_code == 200
     assert chat.json()["assistant_message"] == "Let us solve it."
     assert any(event["type"] == "assistant_message" for event in chat.json()["events"])
+
+
+def test_web_sessions_scope_task_ids_to_server_issued_cookie() -> None:
+    app = create_app(runner=_FakeRunner())
+    owner = TestClient(app)
+    other = TestClient(app)
+
+    seeded = owner.post(
+        "/api/session/shared-name",
+        json={"code": "def owner_secret(): return 42"},
+    )
+    assert seeded.status_code == 200
+    assert seeded.json()["active_code"] == "def owner_secret(): return 42"
+    assert "sandbox_session" in owner.cookies
+
+    other_view = other.get("/api/session/shared-name")
+    assert other_view.status_code == 200
+    assert other_view.json()["active_code"] is None
+
+    other_mutation = other.post(
+        "/api/session/shared-name",
+        json={"clear": True},
+    )
+    assert other_mutation.status_code == 200
+    assert other_mutation.json()["active_code"] is None
+    assert owner.get("/api/session/shared-name").json()["active_code"] == (
+        "def owner_secret(): return 42"
+    )
+
+
+def test_nonlocal_web_mutations_require_auth_and_authorized_reset_works(monkeypatch) -> None:
+    monkeypatch.setenv("SANDBOX_WEB_PUBLIC", "true")
+    monkeypatch.setenv("SANDBOX_WEB_AUTH_TOKEN", "test-token")
+    app = create_app(runner=_FakeRunner())
+    remote = TestClient(app, client=("198.51.100.20", 12345))
+
+    unauthorized = remote.post("/api/reset", json={"task_id": "authorized-task"})
+    assert unauthorized.status_code == 401
+
+    credentials = base64.b64encode(b"copilot:test-token").decode("ascii")
+    authorized = remote.post(
+        "/api/reset",
+        json={"task_id": "authorized-task"},
+        headers={
+            "Authorization": f"Basic {credentials}",
+            "Origin": "http://testserver",
+        },
+    )
+    assert authorized.status_code == 200
+    assert authorized.json() == {"status": "reset", "scope": "authorized-task"}
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["https://attacker.example", "https://testserver"],
+)
+def test_web_rejects_cross_origin_mutations(origin: str) -> None:
+    client = TestClient(create_app(runner=_FakeRunner()))
+    response = client.post(
+        "/api/session/csrf-task",
+        json={"code": "def f(): return 1"},
+        headers={"Origin": origin},
+    )
+    assert response.status_code == 403
 

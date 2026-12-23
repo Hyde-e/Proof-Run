@@ -35,7 +35,7 @@ Browser Web UI (127.0.0.1:8000)         VS Code (Copilot Agent / Cline)
 
 ### 2. Dual Testing Modes
 1. **`self_test` Mode (Exploratory):** Give the AI any coding prompt. It writes both `solution.py` and `test_solution.py`, runs `pytest` inside Docker, and iterates until all tests pass. An integrity tracker warns if previously failing tests are dropped or renamed.
-2. **`fixed_tests` Mode (Locked Challenge):** Pick a built-in challenge from [`problems/`](problems/) (`palindrome`, `merge_intervals`, `valid_brackets`). The AI submits *only* `solution.py` against locked, read-only unit tests—so it cannot alter the tests to cheat.
+2. **`fixed_tests` Mode (Locked Challenge):** Pick a built-in challenge from [`problems/`](problems/) (`palindrome`, `merge_intervals`, `valid_brackets`). Submitted extra files are rejected; configuration, collection, and test outcomes are checked against the exact locked test list. This is fail-closed integrity checking, not a guarantee against arbitrary hostile Python running in the same pytest process.
 
 ### 3. Model-Agnostic OpenAI-Compatible Backend
 * Connects to any OpenAI-compatible `/chat/completions` endpoint (`OPENAI_BASE_URL`, `OPENAI_API_KEY`, `SANDBOX_MODEL`)—including free-tier hosted providers like **OpenRouter** (`https://openrouter.ai/api/v1`) or **Cerebras** (`https://api.cerebras.ai/v1`), as well as local **Ollama** endpoints—with built-in fallback parsing for models that emit JSON tool calls in text.
@@ -113,6 +113,7 @@ Browser Web UI (127.0.0.1:8000)         VS Code (Copilot Agent / Cline)
    $env:OPENAI_BASE_URL = https://openrouter.ai/api/v1
    $env:SANDBOX_MODEL = "openrouter/free"
    .\.venv\Scripts\python.exe -m uvicorn sandbox_mcp.web_app:app --port 8000
+   (uvicorn sandbox_mcp.web_app:app --env-file .env --port 8000)
    ```
 
 4. **Verify with `pytest`:**
@@ -149,9 +150,8 @@ Workspace tutor rules in [`.github/copilot-instructions.md`](.github/copilot-ins
 | `get_problem` | Returns a challenge description, starter code, and locked test names. |
 | `run_python` | Runs a standalone `main.py` snippet inside the hardened Docker container. |
 | `run_tests` | Runs `pytest` in `self_test` or `fixed_tests` mode with retry & integrity guardrails. |
-| `get_session_attempts` | Inspects recorded execution attempts and guardrail status for a `task_id`. |
-| `reset_attempts` | Clears consecutive-failure and test-integrity counters for a new task. |
 
+Retry/integrity state is not resettable through model-visible MCP tools. MCP callers should use a new `task_id` for a genuinely new task; in the web UI, the reset control is a user action scoped to the current browser session. Non-local web access requires `SANDBOX_WEB_AUTH_TOKEN`; set `SANDBOX_WEB_PUBLIC=true` when a reverse proxy makes remote requests appear to originate locally.
 ---
 
 ## Adding Your Own Locked Challenges

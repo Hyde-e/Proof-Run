@@ -2,16 +2,22 @@
 
 import ast
 import asyncio
+import base64
+import binascii
 from dataclasses import asdict
+import hmac
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 from typing import Any, AsyncIterator, Awaitable, Callable, Literal
+from urllib.parse import urlsplit
 import uuid
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 import httpx
 from pydantic import BaseModel, Field
 
@@ -41,7 +47,6 @@ _FALLBACK_TOOL_ALIASES: dict[str, str] = {
     "list_problems": "list_problems",
     "get_problem": "get_problem",
     "get_problem_details": "get_problem",
-    "reset_attempts": "reset_attempts",
     "get_session_attempts": "get_session_attempts",
 }
 _FALLBACK_TOOL_NAMES = frozenset(
@@ -52,7 +57,6 @@ _FALLBACK_TOOL_NAMES = frozenset(
         "get_problem",
         "get_problem_details",
         "get_session_attempts",
-        "reset_attempts",
     }
 )
 
@@ -113,14 +117,6 @@ _TOOL_DEFINITIONS = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "reset_attempts",
-            "description": "Reset retry and integrity tracking for this chat task.",
-            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
-        },
-    },
 ]
 
 _NETWORK_BLOCK_PROBE_CODE = (
@@ -153,7 +149,7 @@ _NETWORK_ERROR_MARKERS = (
 
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1)
-    task_id: str = "web-default"
+    task_id: str = Field(default="web-default", min_length=1, max_length=128)
     problem_id: str | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)
     intent: Literal["edge_cases", "debug_loop", "network_block", "timeout_guard"] | None = None
@@ -161,7 +157,7 @@ class ChatRequest(BaseModel):
 
 
 class ResetRequest(BaseModel):
-    task_id: str | None = None
+    task_id: str = Field(min_length=1, max_length=128)
 
 
 class SessionTargetRequest(BaseModel):
@@ -184,6 +180,60 @@ def _configured_model() -> tuple[str, str, str | None]:
         os.environ.get("SANDBOX_MODEL", "gpt-4o-mini"),
         api_key,
     )
+
+
+def _is_loopback_request(request: Request) -> bool:
+    host = request.client.host if request.client is not None else ""
+    if host == "testclient":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _valid_session_cookie(value: str | None) -> bool:
+    return bool(value and re.fullmatch(r"[A-Za-z0-9_-]{32,64}", value))
+
+
+def _scoped_task_id(request: Request, task_id: str) -> str:
+    if not task_id or len(task_id) > 128:
+        raise HTTPException(status_code=422, detail="task_id must be 1 to 128 characters.")
+    return f"web:{request.state.web_session_id}:{task_id}"
+
+
+def _scope_chat_request(request: ChatRequest, scoped_task_id: str) -> ChatRequest:
+    model_copy = getattr(request, "model_copy", None)
+    if model_copy is not None:
+        return model_copy(update={"task_id": scoped_task_id})
+    return request.copy(update={"task_id": scoped_task_id})
+
+
+def _public_session_state(
+    services: SandboxServices,
+    scoped_task_id: str,
+    task_id: str,
+) -> dict[str, Any]:
+    state = services.get_session_state(scoped_task_id)
+    state["task_id"] = task_id
+    return state
+
+
+def _externalize_event(
+    event: dict[str, Any],
+    scoped_task_id: str,
+    task_id: str,
+) -> dict[str, Any]:
+    def replace_scoped(value: Any) -> Any:
+        if value == scoped_task_id:
+            return task_id
+        if isinstance(value, dict):
+            return {key: replace_scoped(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [replace_scoped(item) for item in value]
+        return value
+
+    return replace_scoped(event)
 
 
 async def _model_events(
@@ -627,8 +677,6 @@ def _dispatch_tool(
         result["solution_code"] = solution_code
         result["test_code"] = test_code
         return result
-    if canonical == "reset_attempts":
-        return services.reset_attempts(task_id)
     if canonical == "get_session_attempts":
         return {
             "task_id": task_id,
@@ -1371,6 +1419,89 @@ def create_app(
     app.state.sandbox_services = services
     web_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "web"))
 
+    @app.middleware("http")
+    async def protect_web_requests(request: Request, call_next):
+        if request.url.path.startswith("/api/"):
+            public_mode = os.environ.get("SANDBOX_WEB_PUBLIC", "").lower() in {
+                "1",
+                "true",
+                "yes",
+            }
+            if public_mode or not _is_loopback_request(request):
+                auth_token = os.environ.get("SANDBOX_WEB_AUTH_TOKEN")
+                if not auth_token:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "detail": (
+                                "Non-local web access requires SANDBOX_WEB_AUTH_TOKEN."
+                            )
+                        },
+                    )
+                authorization = request.headers.get("authorization", "")
+                supplied_token = ""
+                if authorization.lower().startswith("basic "):
+                    try:
+                        decoded = base64.b64decode(
+                            authorization[6:].strip(),
+                            validate=True,
+                        ).decode("utf-8")
+                        _, separator, supplied_token = decoded.partition(":")
+                        if not separator:
+                            supplied_token = ""
+                    except (binascii.Error, UnicodeDecodeError):
+                        supplied_token = ""
+                if not hmac.compare_digest(supplied_token, auth_token):
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Authentication required."},
+                        headers={"WWW-Authenticate": 'Basic realm="Live Code Sandbox"'},
+                    )
+
+            if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                origin = request.headers.get("origin")
+                if origin:
+                    try:
+                        origin_url = urlsplit(origin)
+                    except ValueError:
+                        origin_url = None
+                    if (
+                        origin_url is None
+                        or origin_url.scheme.lower() != request.url.scheme.lower()
+                        or origin_url.netloc.lower()
+                        != request.headers.get("host", "").lower()
+                    ):
+                        return JSONResponse(
+                            status_code=403,
+                            content={"detail": "Cross-origin mutation rejected."},
+                        )
+                elif request.headers.get("sec-fetch-site", "").lower() == "cross-site":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Cross-origin mutation rejected."},
+                    )
+
+        cookie_session = request.cookies.get("sandbox_session")
+        if _valid_session_cookie(cookie_session):
+            request.state.web_session_id = cookie_session
+            issue_cookie = False
+        else:
+            request.state.web_session_id = secrets.token_urlsafe(32)
+            issue_cookie = True
+
+        response = await call_next(request)
+        if issue_cookie:
+            response.set_cookie(
+                "sandbox_session",
+                request.state.web_session_id,
+                httponly=True,
+                secure=request.url.scheme == "https",
+                samesite="strict",
+                path="/",
+                max_age=43_200,
+            )
+        return response
+
     @app.get("/")
     async def index() -> FileResponse:
         return FileResponse(os.path.join(web_root, "index.html"))
@@ -1437,37 +1568,48 @@ def create_app(
         return problems
 
     @app.get("/api/session/{task_id}")
-    async def get_session(task_id: str) -> dict[str, Any]:
-        return services.get_session_state(task_id)
+    async def get_session(task_id: str, request: Request) -> dict[str, Any]:
+        scoped_id = _scoped_task_id(request, task_id)
+        return _public_session_state(services, scoped_id, task_id)
 
     @app.post("/api/session/{task_id}")
-    async def update_session(task_id: str, request: SessionTargetRequest) -> dict[str, Any]:
+    async def update_session(
+        task_id: str,
+        request: SessionTargetRequest,
+        raw_request: Request,
+    ) -> dict[str, Any]:
+        scoped_id = _scoped_task_id(raw_request, task_id)
         if request.clear:
-            services.tracker.clear_target(task_id)
-            return services.get_session_state(task_id)
+            services.tracker.clear_target(scoped_id)
+            return _public_session_state(services, scoped_id, task_id)
         if request.code is not None and request.code.strip():
             services.set_active_target(
-                task_id,
+                scoped_id,
                 request.code,
                 filename=request.filename or "solution.py",
                 problem_id=request.problem_id,
             )
         elif request.problem_id:
-            prob = services.get_problem(request.problem_id, task_id=task_id)
+            prob = services.get_problem(request.problem_id, task_id=scoped_id)
             if not prob.get("found"):
                 raise HTTPException(status_code=404, detail=prob.get("error", "Problem not found"))
-        return services.get_session_state(task_id)
+        return _public_session_state(services, scoped_id, task_id)
 
     @app.post("/api/reset")
-    async def reset(request: ResetRequest) -> dict[str, str]:
-        return services.reset_attempts(request.task_id)
+    async def reset(request: ResetRequest, raw_request: Request) -> dict[str, str]:
+        scoped_id = _scoped_task_id(raw_request, request.task_id)
+        result = services.reset_attempts(scoped_id)
+        result["scope"] = request.task_id
+        return result
 
     @app.post("/api/chat")
-    async def chat(request: ChatRequest) -> dict[str, Any]:
+    async def chat(request: ChatRequest, raw_request: Request) -> dict[str, Any]:
+        scoped_id = _scoped_task_id(raw_request, request.task_id)
+        scoped_request = _scope_chat_request(request, scoped_id)
         events: list[dict[str, Any]] = []
         try:
-            async for event in _chat_events(request, services, model_transport):
-                events.append(event)
+            async for event in _chat_events(scoped_request, services, model_transport):
+                events.append(_externalize_event(event, scoped_id, request.task_id))
         except HTTPException:
             raise
         errors = [event for event in events if event["type"] == "error"]
@@ -1480,13 +1622,15 @@ def create_app(
             "task_id": request.task_id,
             "events": events,
             "assistant_message": assistant_messages[-1] if assistant_messages else "",
-            "session": services.get_session_state(request.task_id),
+            "session": _public_session_state(services, scoped_id, request.task_id),
         }
 
     @app.post("/api/chat/stream")
     async def chat_stream(request: ChatRequest, raw_request: Request) -> StreamingResponse:
+        scoped_id = _scoped_task_id(raw_request, request.task_id)
+        scoped_request = _scope_chat_request(request, scoped_id)
         if request.intent not in ("network_block", "timeout_guard"):
-            preview_target = _sync_request_target(request, services)
+            preview_target = _sync_request_target(scoped_request, services)
             has_target = bool(preview_target.active_code and preview_target.active_code.strip())
             skip_model_check = (
                 request.intent in ("edge_cases", "debug_loop") and not has_target
@@ -1499,14 +1643,19 @@ def create_app(
         async def event_stream() -> AsyncIterator[str]:
             try:
                 async for event in _chat_events(
-                    request,
+                    scoped_request,
                     services,
                     model_transport,
                     is_disconnected=raw_request.is_disconnected,
                 ):
                     if await raw_request.is_disconnected():
                         break
-                    yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+                    public_event = _externalize_event(
+                        event,
+                        scoped_id,
+                        request.task_id,
+                    )
+                    yield f"data: {json.dumps(public_event, ensure_ascii=False)}\n\n"
             except (asyncio.CancelledError, GeneratorExit):
                 return
             except Exception as exc:
